@@ -27,8 +27,14 @@ async function request<T>(
     headers: { 'Content-Type': 'application/json', ...(options.headers ?? {}) },
   })
   if (!res.ok) {
-    const text = await res.text().catch(() => res.statusText)
-    throw new Error(`API ${res.status}: ${text}`)
+    let detail = res.statusText
+    try {
+      const body = await res.json()
+      if (typeof body?.detail === 'string') detail = body.detail
+    } catch {
+      // non-JSON error body; keep statusText
+    }
+    throw new Error(detail)
   }
   return res.json() as Promise<T>
 }

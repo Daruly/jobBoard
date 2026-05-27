@@ -20,9 +20,14 @@ out/
 .pnpm-store/
 npm-debug.log*
 pnpm-debug.log*
+next-env.d.ts
+*.tsbuildinfo
 
 # OS / editor
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
+
+# Local agent state
+.claude/
