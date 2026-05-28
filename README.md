@@ -37,6 +37,7 @@
 - [How Redis is used](#how-redis-is-used)
 - [How admin auth works (magic link)](#how-admin-auth-works-magic-link)
 - [Email confirmations](#email-confirmations)
+- [Telegram admin bot](#telegram-admin-bot)
 - [Tech stack](#tech-stack)
 - [Live URLs](#live-urls)
 - [Local development](#local-development)
@@ -72,7 +73,7 @@ Every item from the take-home brief, mapped to where it lives in this repo.
 | Admin area protected | Yes | Magic-link email sign-in → Redis session token → httpOnly cookie → Next.js middleware. See [auth flow](#how-admin-auth-works-magic-link) |
 | Application confirmation (email / WhatsApp / SMS) | Yes | Email via Brevo, dispatched in a FastAPI `BackgroundTask` after the 201 response |
 
-**Bonus (Telegram bot):** intentionally not built. See [What I'd improve next](#what-id-improve-next).
+**Bonus (Telegram bot):** built as a separate Railway worker. See [Telegram admin bot](#telegram-admin-bot).
 
 ---
 
@@ -164,6 +165,31 @@ Sent through [Brevo](https://brevo.com) via their transactional REST API.
 - **Fallback behaviour:** if Brevo is unreachable, the user still sees a success page; the failure surfaces in Railway logs as `app.email - Brevo email failed for …`.
 
 See [`backend/app/email.py`](backend/app/email.py).
+
+---
+
+## Telegram admin bot
+
+A separate Railway worker (long-polling, no webhook) that lets an admin manage the board from Telegram. Lives in [`backend/app/bot/`](backend/app/bot) and shares the same Postgres and Redis with the API.
+
+**Access** is a hard whitelist: only Telegram user IDs listed in `TELEGRAM_ADMIN_IDS` get any reply. Everyone else is silently dropped (logged at WARN). To find your user ID, message [@userinfobot](https://t.me/userinfobot).
+
+**Usage**
+
+1. Open the bot in Telegram and send `/start`.
+2. Use the inline menu or commands:
+
+| Command | What it does |
+|---|---|
+| `/menu` | Main inline menu |
+| `/jobs` | Paginated list of jobs (🟢 open / 🔴 closed). Tap a job to see its card |
+| `/stats` | Today and last-7-days application totals with an ASCII bar chart |
+| `/cancel` | Exit a create/edit wizard |
+| `/help` | Command list |
+
+From a job card you can edit any field, toggle open/closed, view candidates, or delete the job. Creating a job is a three-step wizard (title → location → description → confirm). Every write invalidates the same `jobs:open` cache the web admin uses, so changes appear on the public site instantly.
+
+See [bot architecture in CLAUDE.md](CLAUDE.md#telegram-admin-bot) for implementation details and Railway setup.
 
 ---
 
@@ -320,7 +346,6 @@ If this were going past a take-home into something I'd actually run for a real t
 - **Tests.** A pytest suite covering the application happy path + rate-limit edge case; a Playwright smoke test for the public flow and admin sign-in.
 - **Alembic.** `Base.metadata.create_all()` is fine for a take-home; for a long-lived schema I want reviewable migrations.
 - **Email deliverability.** Verify a real domain in Brevo (SPF + DKIM) so confirmations don't land in spam.
-- **Telegram bot (the brief's bonus).** A worker service in the same Railway project, sharing the Postgres URL, with a `chat_id` whitelist for admin commands `/jobs`, `/new`, `/close`, `/applications`.
 - **Observability.** Structured logging (JSON) + Sentry on both services; a `/metrics` endpoint and a Grafana board for application-throughput trends.
 - **Rate limiting beyond apply.** Magic-link request endpoint should itself be rate-limited per IP - currently relies on Brevo's outbound limits.
 - **Search & pagination.** Job list grows past 50 entries; add cursor pagination and a title/location filter.

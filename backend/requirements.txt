@@ -6,3 +6,4 @@ redis==5.2.1
 httpx==0.28.1
 pydantic[email]==2.10.3
 python-multipart==0.0.20
+aiogram==3.13.1
