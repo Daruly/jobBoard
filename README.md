@@ -21,7 +21,7 @@
 
 ## Demo
 
-<video src="https://github.com/Daruly/jobBoard/releases/download/media/use-case.mp4" controls width="100%"></video>
+![Use case demo](docs/show-case.gif)
 
 ---
 
