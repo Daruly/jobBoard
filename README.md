@@ -15,21 +15,15 @@
 
 </div>
 
-<img width="777" height="862" alt="image" src="https://github.com/user-attachments/assets/14a7a8c5-2bd7-4252-9f8e-bda2c2c08f56" />
-
 ---
 
 ## Demo
 
 ![Use case demo](docs/show-case.gif)
 
----
-
-## Railway deployment
-
-The app runs as **four services in one Railway project** — two managed templates (Postgres + Redis) and two GitHub-backed services (FastAPI backend, Next.js frontend). All services share the same internal network and reference each other's secrets via Railway's `${{Service.VAR}}` syntax.
-
-![Railway services overview](docs/railway-deploy.png)
+<p align="center">
+  <img width="777" alt="Railway services overview" src="https://github.com/user-attachments/assets/14a7a8c5-2bd7-4252-9f8e-bda2c2c08f56" />
+</p>
 
 ![Railway deploy flow](docs/railway-deploy.gif)
 
@@ -277,10 +271,6 @@ The Railway dashboard for this project hosts **four services** in one environmen
 | `Redis-CArr` | Railway template | Cache, counters, sessions, rate limits |
 | `backend` | GitHub repo, root dir `backend/` | FastAPI on Railpack (Python 3.12) |
 | `frontend` | GitHub repo, root dir `frontend/` | Next.js on Railpack (Node 20) |
-
-![Railway dashboard with the four services running](docs/railway-deploy.png)
-
-> Replace the screenshot at `docs/railway-deploy.png` with your own dashboard image.
 
 ### One-time setup
 
