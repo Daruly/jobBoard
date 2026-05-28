@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import FRONTEND_URL
 from app.db import engine
 from app.models import Base
-from app.routers import applications, jobs
+from app.routers import applications, auth, jobs
 
 
 @asynccontextmanager
@@ -28,6 +28,7 @@ app.add_middleware(
 
 app.include_router(jobs.router)
 app.include_router(applications.router)
+app.include_router(auth.router)
 
 
 @app.get("/healthz", tags=["system"])

@@ -4,10 +4,11 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cache import get_application_stats
 from app.db import get_session
 from app.deps import require_admin
 from app.models import Application
-from app.schemas import ApplicationOut
+from app.schemas import ApplicationOut, StatsOut
 
 router = APIRouter()
 
@@ -26,3 +27,12 @@ async def admin_list_applications(
         query = query.where(Application.job_id == job_id)
     result = await session.execute(query)
     return result.scalars().all()
+
+
+@router.get(
+    "/admin/stats",
+    response_model=StatsOut,
+    dependencies=[Depends(require_admin)],
+)
+async def admin_stats() -> Annotated[dict, "StatsOut payload computed from Redis"]:
+    return await get_application_stats()

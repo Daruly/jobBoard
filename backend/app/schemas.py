@@ -28,6 +28,10 @@ class JobOut(JobBase):
     created_at: datetime
 
 
+class JobWithViewsOut(JobOut):
+    views: int = 0
+
+
 class ApplicationCreate(BaseModel):
     name: str
     email: EmailStr
@@ -43,3 +47,33 @@ class ApplicationOut(BaseModel):
     email: str
     message: str
     created_at: datetime
+
+
+# ── Auth schemas ──────────────────────────────────────────────────────────────
+
+
+class AuthRequestIn(BaseModel):
+    email: EmailStr
+
+
+class AuthVerifyIn(BaseModel):
+    token: str
+
+
+class AuthSessionOut(BaseModel):
+    session_token: str
+    email: str
+
+
+# ── Stats schema ──────────────────────────────────────────────────────────────
+
+
+class StatsDay(BaseModel):
+    date: str
+    count: int
+
+
+class StatsOut(BaseModel):
+    today: int
+    week: int
+    last_7_days: list[StatsDay]

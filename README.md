@@ -298,3 +298,9 @@ Open **http://localhost:3000**.
 - **Error pages** — custom Next.js `error.tsx` and `not-found.tsx` per route group
 - **Optimistic UI** — client-side state updates while server action runs
 - **Telegram bot** (Phase 4) — aiogram 3.x Railway worker for managing listings without browser
+
+
+Email pushes
+Оставить sandbox + объяснить в README — для take-home допустимо, явно прописать «email demo требует адрес, верифицированный на Resend account».
+Верифицировать домен — нужен свой домен, добавляешь DNS-записи (SPF, DKIM), ~15 мин. Тогда можно отправлять с apply@твойдомен.
+Использовать Mailtrap / Brevo — у них песочница без ограничения на получателя.

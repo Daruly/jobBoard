@@ -1,16 +1,19 @@
 from fastapi import HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.config import ADMIN_TOKEN
+from app.cache import lookup_session
 
-_bearer = HTTPBearer()
+bearer_scheme = HTTPBearer()
 
 
 async def require_admin(
-    credentials: HTTPAuthorizationCredentials = Security(_bearer),
-) -> None:
-    if credentials.credentials != ADMIN_TOKEN:
+    credentials: HTTPAuthorizationCredentials = Security(bearer_scheme),
+) -> str:
+    """Validate a Redis-backed admin session token; returns the admin email."""
+    email = await lookup_session(credentials.credentials)
+    if not email:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid admin token",
+            detail="Invalid or expired session",
         )
+    return email

@@ -1,7 +1,7 @@
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import Link from 'next/link'
-import { adminListJobs, adminUpdateJob, type Job } from '@/lib/api'
+import { adminGetStats, adminListJobs, adminUpdateJob, type Job, type Stats } from '@/lib/api'
 import { logoutAction } from './login/actions'
 import { revalidatePath } from 'next/cache'
 
@@ -21,11 +21,12 @@ export default async function AdminDashboard() {
   if (!token) redirect('/admin/login')
 
   let jobs: Job[] = []
+  let stats: Stats | null = null
   let error: string | null = null
   try {
-    jobs = await adminListJobs(token)
+    ;[jobs, stats] = await Promise.all([adminListJobs(token), adminGetStats(token)])
   } catch {
-    error = 'Failed to load jobs. Check your token.'
+    error = 'Session expired or backend unreachable. Sign in again.'
   }
 
   return (
@@ -47,6 +48,38 @@ export default async function AdminDashboard() {
       </header>
 
       <main className="max-w-5xl mx-auto px-4 py-8">
+        {stats && (
+          <section aria-label="Application statistics" className="mb-8">
+            <h2 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-3">
+              Applications (Redis-backed live counters)
+            </h2>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="bg-white rounded-xl border border-gray-200 p-4">
+                <div className="text-xs text-gray-500">Today</div>
+                <div className="mt-1 text-2xl font-bold text-gray-900">{stats.today}</div>
+              </div>
+              <div className="bg-white rounded-xl border border-gray-200 p-4">
+                <div className="text-xs text-gray-500">Last 7 days</div>
+                <div className="mt-1 text-2xl font-bold text-gray-900">{stats.week}</div>
+              </div>
+              <div className="bg-white rounded-xl border border-gray-200 p-4 col-span-2 flex items-end gap-1 h-20">
+                {stats.last_7_days.map((d) => {
+                  const max = Math.max(1, ...stats!.last_7_days.map((x) => x.count))
+                  const h = Math.max(4, Math.round((d.count / max) * 56))
+                  return (
+                    <div
+                      key={d.date}
+                      title={`${d.date}: ${d.count}`}
+                      className="flex-1 bg-blue-500 rounded-t opacity-80 hover:opacity-100 transition-opacity"
+                      style={{ height: `${h}px` }}
+                    />
+                  )
+                })}
+              </div>
+            </div>
+          </section>
+        )}
+
         <div className="flex items-center justify-between mb-6">
           <h2 className="text-lg font-semibold text-gray-900">Job Listings</h2>
           <Link

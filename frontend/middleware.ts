@@ -10,5 +10,5 @@ export function middleware(request: NextRequest) {
 
 export const config = {
   // Protect all /admin/* routes except /admin/login
-  matcher: ['/admin/((?!login).*)'],
+  matcher: ['/admin/((?!login|auth).*)'],
 }

@@ -20,10 +20,20 @@ function JobCard({ job }: { job: Job }) {
           </span>
         </div>
         <div className="mt-4 flex items-center justify-between">
-          <span className="text-xs text-gray-400">
-            {new Date(job.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+          <div className="flex items-center gap-3 text-xs text-gray-400">
+            <span>
+              {new Date(job.created_at).toLocaleDateString('en-US', {
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric',
+              })}
+            </span>
+            <span aria-hidden>·</span>
+            <span title="Views tracked in Redis">👁 {job.views ?? 0}</span>
+          </div>
+          <span className="text-sm font-medium text-blue-600 group-hover:underline">
+            View &amp; Apply →
           </span>
-          <span className="text-sm font-medium text-blue-600 group-hover:underline">View &amp; Apply →</span>
         </div>
       </div>
     </Link>
