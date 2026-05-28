@@ -17,6 +17,22 @@
 
 ---
 
+## Demo
+
+<video src="https://github.com/Daruly/jobBoard/releases/download/media/use-case.mp4" controls width="100%"></video>
+
+---
+
+## Railway deployment
+
+The app runs as **four services in one Railway project** — two managed templates (Postgres + Redis) and two GitHub-backed services (FastAPI backend, Next.js frontend). All services share the same internal network and reference each other's secrets via Railway's `${{Service.VAR}}` syntax.
+
+![Railway services overview](docs/railway-deploy.png)
+
+![Railway deploy flow](docs/railway-deploy.gif)
+
+---
+
 ## Table of contents
 
 - [What it does](#what-it-does)
