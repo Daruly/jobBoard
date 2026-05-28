@@ -108,6 +108,7 @@ backend/
     routers/
       jobs.py          public jobs + admin job CRUD
       applications.py  admin applications listing
+  railpack.json    Railway build config (provider: python, start: uvicorn)
   Procfile, requirements.txt, runtime.txt, .env.example
 
 frontend/
@@ -117,9 +118,107 @@ frontend/
     layout.tsx       root layout
   lib/api.ts         typed API client (public + admin functions)
   middleware.ts      protects /admin/* (except /admin/login) via cookie
+  railpack.json      Railway build config (provider: node, start: next start)
 ```
 
-## Local development
+## Deploying to Railway
+
+This is the recommended path. The project ships with a `railpack.json` in each
+service folder so Railway's Railpack builder works out of the box.
+
+### One-time setup
+
+1. **Create the Railway project** — `railway.app/new` → **Deploy from GitHub repo** → select this repo.
+2. **Add Postgres** — inside the project: `+ New` → **Database** → **PostgreSQL**. Wait for `Online`.
+3. **Add Redis** — `+ New` → **Database** → **Redis**. Wait for `Online`.
+4. **Sign up at resend.com** — copy your API key from `API Keys` → `Create API Key`.
+5. **Generate an admin token** locally — `openssl rand -hex 32` (or any 32-byte hex string).
+
+### Backend service
+
+1. `+ New` → **GitHub Repo** → select this repo → name the service `backend`.
+2. **Settings → Source → Root Directory** = `backend` → Save. *Without this Railpack can't find `requirements.txt`.*
+3. **Variables → Raw Editor** → paste:
+   ```
+   DATABASE_URL=${{Postgres.DATABASE_URL}}
+   REDIS_URL=${{Redis.REDIS_URL}}
+   ADMIN_TOKEN=<your 32-byte hex token>
+   RESEND_API_KEY=<your Resend API key>
+   FRONTEND_URL=https://${{frontend.RAILWAY_PUBLIC_DOMAIN}}
+   ```
+   > The `${{ServiceName.VAR}}` syntax pulls values from sibling services automatically.
+   > Replace `Postgres` / `Redis` / `frontend` if your service names differ — check
+   > **Settings → Service Name** of each. Avoid quotes; the editor takes raw `KEY=VALUE`.
+
+4. **Settings → Networking → Generate Domain**. Note the URL (e.g. `backend-production-abc.up.railway.app`).
+5. **Deployments tab** — wait for green. First deploy takes ~2-3 minutes.
+
+### Frontend service
+
+1. `+ New` → **GitHub Repo** → same repo → name the service `frontend`.
+2. **Settings → Source → Root Directory** = `frontend`.
+3. **Variables → Raw Editor**:
+   ```
+   NEXT_PUBLIC_API_URL=https://${{backend.RAILWAY_PUBLIC_DOMAIN}}
+   ```
+4. **Settings → Networking → Generate Domain**.
+5. Wait for the deploy to finish.
+
+### Finding your live URLs
+
+After both services finish deploying:
+
+- **Frontend (public app)** — `backend` service → **Settings → Networking → Public Networking** → click the generated domain (or copy the URL). This is what you share / open in the browser.
+- **Backend Swagger** — same place on the `backend` service, then append `/docs` → `https://backend-production-abc.up.railway.app/docs`.
+- **Healthcheck** — append `/healthz` to the backend URL → should return `{"ok":true}`.
+
+### Smoke-testing the live deploy
+
+```bash
+BACKEND=https://<your-backend-domain>
+FRONTEND=https://<your-frontend-domain>
+TOKEN=<your ADMIN_TOKEN>
+
+# 1. Backend is alive
+curl -s $BACKEND/healthz                          # {"ok":true}
+
+# 2. Create a job
+curl -s -X POST $BACKEND/admin/jobs \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Backend Engineer","description":"Build APIs","location":"Remote"}'
+
+# 3. List open jobs (hits Redis cache after first call)
+curl -s $BACKEND/jobs
+
+# 4. Submit application (rate-limited by email)
+curl -s -X POST $BACKEND/jobs/1/apply \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Jane","email":"you@example.com","message":"Hi"}'
+
+# 5. Open frontend in browser
+echo $FRONTEND
+```
+
+Then open `$FRONTEND` in your browser:
+1. See the job from step 2 in the public list.
+2. Click it → submit an application → check the inbox.
+3. Go to `$FRONTEND/admin/login` → paste your `ADMIN_TOKEN` → see the dashboard + applications.
+
+### Common Railway issues
+
+| Symptom | Fix |
+|---|---|
+| Build fails with `railpack process exited` | Root Directory not set — set to `backend` or `frontend` in service Settings. |
+| `Could not open requirements file` | Same as above — Railpack ran from repo root, not `backend/`. |
+| `ERROR: required env var 'DATABASE_URL' is not set` | Reference variable can't resolve — check that the Postgres service is named exactly as written in the `${{...}}` reference. Click the eye icon in Variables to see the resolved value. |
+| `CORS` error in browser console | `FRONTEND_URL` on the backend doesn't match the actual frontend domain. Update and redeploy. |
+| Application form returns 500 | Resend API key invalid or missing. Check `RESEND_API_KEY` and the backend logs. |
+| Cold start after period of inactivity | Free Railway containers sleep — the first request takes a few extra seconds. |
+
+## Local development (optional)
+
+You don't need this for evaluating the live service. Use it only if you're modifying code.
 
 ### Backend
 
@@ -133,151 +232,60 @@ source .venv/bin/activate
 
 pip install -r requirements.txt
 cp .env.example .env
-# Fill in .env with your values (see env vars table below)
+# Fill .env with real values (see env vars table). For DATABASE_URL/REDIS_URL
+# you can either spin up local Postgres+Redis (Docker) or copy
+# DATABASE_PUBLIC_URL / REDIS_PUBLIC_URL from your Railway services.
 
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8000 --env-file .env
 ```
 
-Open **http://localhost:8000/docs** — all endpoints with Swagger UI.
+> Note the `--env-file .env` flag — uvicorn does not auto-load `.env` files and
+> `config.py` reads via `os.getenv`, so without this flag the process will fail
+> with `ERROR: required env var 'DATABASE_URL' is not set`.
+
+Open **http://localhost:8000/docs**.
 
 ### Frontend
 
 ```bash
 cd frontend
-pnpm install          # or: npm install
+npm install                                  # or: pnpm install
 cp .env.local.example .env.local
 # Set NEXT_PUBLIC_API_URL=http://localhost:8000
 
-pnpm dev
+npm run dev                                  # or: pnpm dev
 ```
 
 Open **http://localhost:3000**.
 
-> **Tip:** run both at once — two terminals, backend on `:8000`, frontend on `:3000`.
-> The frontend reads the backend URL from `NEXT_PUBLIC_API_URL`, so make sure it
-> points at `http://localhost:8000` while developing locally.
-
-## Testing the product
-
-There is no automated test suite (intentional for a 2-hour build). Instead, verify
-the product manually across three layers. Each block below is independently runnable.
-
-### 1. Backend API — via Swagger (`/docs`)
-
-With the backend running, open **http://localhost:8000/docs**:
-
-1. Click **Authorize** → enter your `ADMIN_TOKEN` (paste the raw token; Swagger adds the `Bearer ` prefix).
-2. `POST /admin/jobs` with body:
-   ```json
-   { "title": "Backend Engineer", "description": "Build APIs", "location": "Remote" }
-   ```
-   → expect **201** and a job `id`.
-3. `GET /jobs` → expect the job in the list.
-4. `POST /jobs/{id}/apply` with `{ "name": "Jane", "email": "jane@example.com", "message": "Hi" }`
-   → expect **201**.
-5. Repeat step 4 with the **same email** → expect **429** (rate limit).
-6. `GET /admin/applications` → expect Jane's application.
-7. `PATCH /admin/jobs/{id}` with `{ "is_open": false }` → **200**; then `GET /jobs` → job is gone (closed + cache invalidated).
-
-### 2. Backend API — via curl
-
-```bash
-BASE=http://localhost:8000
-TOKEN=your_admin_token
-
-# health
-curl -s $BASE/healthz                      # {"ok":true}
-
-# create a job (admin)
-curl -s -X POST $BASE/admin/jobs \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Backend Engineer","description":"Build APIs","location":"Remote"}'
-
-# list open jobs (public, Redis-cached)
-curl -s $BASE/jobs
-
-# apply (rate-limited: run twice with same email → second returns 429)
-curl -s -X POST $BASE/jobs/1/apply \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Jane","email":"jane@example.com","message":"Hi"}'
-
-# admin sees applications
-curl -s $BASE/admin/applications -H "Authorization: Bearer $TOKEN"
-
-# auth is enforced (no token → 401/403)
-curl -s -o /dev/null -w "%{http_code}\n" $BASE/admin/jobs
-```
-
-### 3. Frontend — golden-path in the browser
-
-With both servers running:
-
-1. Open **http://localhost:3000** → open jobs are listed.
-2. Click a job → detail page with the apply form.
-3. Submit an application → success message; check the inbox for the confirmation email.
-4. Go to **/admin/login** → enter the `ADMIN_TOKEN` → redirected to the dashboard.
-5. **+ New Job** → create a listing → it appears publicly.
-6. **Applications** → the submitted application is visible (filter by job via the per-row link).
-7. **Close** a job → it disappears from the public list.
-8. Sign out → visiting `/admin` redirects back to `/admin/login` (middleware guard).
-
-### What to watch for
-
-- **Email not arriving?** Check spam, then the backend logs — Resend errors are logged
-  (`Resend email failed for ...`) without breaking the request.
-- **CORS error on apply?** Set the backend `FRONTEND_URL` to your frontend origin and restart.
-- **Rate limit feels stuck?** The key lives 1 hour per email; use a different email or flush Redis.
-
 ## Environment variables
 
-### Backend (`backend/.env`)
+### Backend
 
-| Variable | Required | Description |
-|---|---|---|
-| `DATABASE_URL` | ✅ | PostgreSQL URL (`postgres://...` auto-rewritten to `postgresql+asyncpg://`) |
-| `ADMIN_TOKEN` | ✅ | Secret token for admin API (`openssl rand -hex 32`) |
-| `RESEND_API_KEY` | ✅ | Resend API key for email confirmations |
-| `REDIS_URL` | default: `redis://localhost:6379` | Redis connection string |
-| `FRONTEND_URL` | default: `http://localhost:3000` | Allowed CORS origin |
+| Variable | Required | Railway value | Local value |
+|---|---|---|---|
+| `DATABASE_URL` | yes | `${{Postgres.DATABASE_URL}}` | full `postgres://...` URL |
+| `REDIS_URL` | yes | `${{Redis.REDIS_URL}}` | `redis://localhost:6379` |
+| `ADMIN_TOKEN` | yes | 32-byte hex (`openssl rand -hex 32`) | same |
+| `RESEND_API_KEY` | yes | from resend.com | same |
+| `FRONTEND_URL` | yes | `https://${{frontend.RAILWAY_PUBLIC_DOMAIN}}` | `http://localhost:3000` |
 
-### Frontend (`frontend/.env.local`)
+### Frontend
 
-| Variable | Required | Description |
-|---|---|---|
-| `NEXT_PUBLIC_API_URL` | ✅ | Backend URL without trailing slash |
+| Variable | Required | Railway value | Local value |
+|---|---|---|---|
+| `NEXT_PUBLIC_API_URL` | yes | `https://${{backend.RAILWAY_PUBLIC_DOMAIN}}` | `http://localhost:8000` |
 
-## Railway deployment
-
-The project uses **4 Railway services** in one project:
-
-| Service | Type | Root dir |
-|---|---|---|
-| `Postgres` | Railway template | — |
-| `Redis` | Railway template | — |
-| `backend` | GitHub repo | `backend/` |
-| `frontend` | GitHub repo | `frontend/` |
-
-Backend reference variables:
-```
-DATABASE_URL  = ${{Postgres.DATABASE_URL}}
-REDIS_URL     = ${{Redis.REDIS_URL}}
-ADMIN_TOKEN   = <your token>
-RESEND_API_KEY = <your key>
-FRONTEND_URL  = <Railway frontend domain>
-```
-
-Frontend reference variables:
-```
-NEXT_PUBLIC_API_URL = <Railway backend domain>
-```
+> Replace `Postgres` / `Redis` / `frontend` / `backend` with whatever the
+> services are actually named in your Railway project. Check
+> **Service → Settings → Service Name** for each.
 
 ## Redis usage
 
-1. **Cache-aside on `GET /jobs`** (`backend/app/cache.py`, `backend/app/routers/jobs.py`)
+1. **Cache-aside on `GET /jobs`** ([backend/app/cache.py](backend/app/cache.py), [backend/app/routers/jobs.py](backend/app/routers/jobs.py))
    The list of open jobs is stored in Redis with a 60-second TTL. On create/update the key is deleted so the next request repopulates it. This offloads repeated reads from Postgres.
 
-2. **Sliding-window rate limit on `POST /jobs/{id}/apply`** (`backend/app/cache.py`)
+2. **Sliding-window rate limit on `POST /jobs/{id}/apply`** ([backend/app/cache.py](backend/app/cache.py))
    A Redis key `rate:apply:<email>` is set with a 3600-second TTL on the first application. Subsequent attempts within the hour receive HTTP 429. This prevents spam without a database write.
 
 ## What I'd improve

@@ -10,7 +10,16 @@ async function createJobAction(formData: FormData) {
   const title = formData.get('title')?.toString().trim() ?? ''
   const description = formData.get('description')?.toString().trim() ?? ''
   const location = formData.get('location')?.toString().trim() || undefined
-  await adminCreateJob(token, { title, description, location, is_open: true })
+  try {
+    await adminCreateJob(token, { title, description, location, is_open: true })
+  } catch (error) {
+    console.error('[admin/new] createJobAction failed', {
+      apiUrl: process.env.NEXT_PUBLIC_API_URL,
+      tokenLen: token.length,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    throw error
+  }
   revalidatePath('/admin')
   redirect('/admin')
 }
