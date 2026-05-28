@@ -1,306 +1,379 @@
+<div align="center">
+
 # Job Board
 
-A full-stack job board built with FastAPI + Next.js 14, deployed on Railway.
+**A full-stack job board with a public site, a protected admin panel, and email confirmations — deployed end-to-end on Railway.**
 
-## What's built
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+[![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=next.js&logoColor=white)](https://nextjs.org)
+[![Postgres](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org)
+[![Redis](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)](https://redis.io)
+[![Railway](https://img.shields.io/badge/Deployed%20on-Railway-0B0D0E?logo=railway&logoColor=white)](https://railway.app)
+[![Brevo](https://img.shields.io/badge/Email-Brevo-0B996E)](https://brevo.com)
 
-- **Public side** — browse open job listings, view details, submit an application
-- **Admin side** — protected by bearer token; create/close jobs, view all applications
-- **Email confirmation** — applicants receive a confirmation email via Resend (sent via BackgroundTasks, non-blocking)
-- **Redis caching** — open jobs list cached 60 s (cache-aside pattern), invalidated on job create/update
-- **Redis rate limiting** — sliding-window: max 1 application per email address per hour
+[Live site](https://frontend-production-2aa03.up.railway.app) · [Admin login](https://frontend-production-2aa03.up.railway.app/admin/login) · [API docs (Swagger)](https://backend-production-55df.up.railway.app/docs)
+
+</div>
+
+---
+
+## Table of contents
+
+- [What it does](#what-it-does)
+- [Spec checklist](#spec-checklist)
+- [Architecture](#architecture)
+- [How Redis is used](#how-redis-is-used)
+- [How admin auth works (magic link)](#how-admin-auth-works-magic-link)
+- [Email confirmations](#email-confirmations)
+- [Tech stack](#tech-stack)
+- [Live URLs](#live-urls)
+- [Local development](#local-development)
+- [Deploying to Railway](#deploying-to-railway)
+- [API reference](#api-reference)
+- [Project layout](#project-layout)
+- [What I'd improve next](#what-id-improve-next)
+
+---
+
+## What it does
+
+| Side | URL | What you can do |
+|---|---|---|
+| **Public** | `/` and `/jobs/{id}` | Browse open roles, view details with a live view counter, submit one application per role |
+| **Admin** | `/admin` (magic-link sign-in) | View a Redis-backed live stats dashboard, create / edit / close jobs, browse applications per job |
+
+After a candidate submits an application, they receive a confirmation email and the apply button enters a 1-hour cooldown for their address — with a visible countdown sourced from a Redis TTL.
+
+---
+
+## Spec checklist
+
+Every item from the take-home brief, mapped to where it lives in this repo.
+
+| Requirement | Status | Where |
+|---|---|---|
+| FastAPI backend | ✅ | [`backend/app/`](backend/app/) |
+| Separate frontends for admin and public | ✅ | Single Next.js App Router app split via route groups [`(public)`](frontend/app/%28public%29) and [`(admin)`](frontend/app/%28admin%29) with [`middleware.ts`](frontend/middleware.ts) gating `/admin/*` |
+| PostgreSQL used meaningfully | ✅ | Two relational tables (`jobs` 1 — N `applications`) with FK + indexes — see [`models.py`](backend/app/models.py) |
+| Redis used meaningfully | ✅ | Five distinct patterns — see [How Redis is used](#how-redis-is-used) |
+| Deployed on Railway, no Docker | ✅ | Nixpacks/Railpack auto-detect via [`railpack.json`](backend/railpack.json) on both services |
+| Railway templates / built-ins for DB and Redis | ✅ | Postgres template + Redis template in the same project, referenced via `${{Service.VAR}}` |
+| Admin area protected | ✅ | Magic-link email sign-in → Redis session token → httpOnly cookie → Next.js middleware. See [auth flow](#how-admin-auth-works-magic-link) |
+| Application confirmation (email / WhatsApp / SMS) | ✅ | Email via Brevo, dispatched in a FastAPI `BackgroundTask` after the 201 response |
+
+**Bonus (Telegram bot):** intentionally not built. See [What I'd improve next](#what-id-improve-next).
+
+---
 
 ## Architecture
 
-### System overview
-
 ```
-                          ┌─────────────────────────────────────────┐
-                          │            Next.js 14 (App Router)        │
-   Browser ──────────────►│                                           │
-                          │  (public)/        public listing + apply  │
-                          │  (admin)/admin/   dashboard / new / apps   │
-                          │  middleware.ts    cookie guard on /admin/* │
-                          │  lib/api.ts       typed fetch client       │
-                          └───────────────┬───────────────────────────┘
-                                          │  HTTP (NEXT_PUBLIC_API_URL)
-                                          ▼
-                          ┌─────────────────────────────────────────┐
-                          │              FastAPI backend              │
-                          │  routers/jobs.py         public + admin   │
-                          │  routers/applications.py admin apps list  │
-                          │  deps.py                 Bearer auth dep   │
-                          │  cache.py                Redis helpers     │
-                          │  email.py                Resend client     │
-                          └───┬───────────────┬──────────────┬────────┘
-                              │               │              │
-                    SQLAlchemy 2.0       Redis (async)    Resend API
-                    async (asyncpg)           │          (BackgroundTask,
-                              │               │           non-blocking)
-                              ▼               ▼
-                        ┌──────────┐    ┌──────────┐
-                        │ Postgres │    │  Redis   │
-                        │ jobs     │    │ cache +  │
-                        │ applic.  │    │ ratelimit│
-                        └──────────┘    └──────────┘
-```
-
-### Request flow: `POST /jobs/{id}/apply`
-
-The most interesting path — it touches every layer:
-
-```
-1. Client submits apply form (client component)
-2. FastAPI validates body with Pydantic (ApplicationCreate, EmailStr)
-3. Load job → 404 if missing, 409 if closed
-4. Redis sliding-window check (rate:apply:<email>)
-       └─ key exists?  → 429 Too Many Requests
-       └─ no key       → SET key, TTL 3600s, continue
-5. INSERT application (SQLAlchemy async) → commit
-6. Schedule confirmation email as a BackgroundTask (returns 201 immediately)
-7. Resend email fires after the response is sent (failures logged, not raised)
+                       ┌─────────────────────────────────┐
+                       │       Railway Project           │
+                       │                                 │
+  Candidate browser    │   ┌───────────────────────┐     │
+        │              │   │  frontend (Next.js)   │     │
+        ▼              │   │  Route groups:        │     │
+ ┌─────────────┐  HTTPS│   │   (public)  (admin)   │     │
+ │  Public UI  │◄──────┼──►│  middleware gates     │     │
+ │  /jobs/...  │       │   │  /admin/* via cookie  │     │
+ └─────────────┘       │   └─────────┬─────────────┘     │
+                       │             │ fetch (Bearer)    │
+        │              │             ▼                   │
+        │              │   ┌───────────────────────┐     │
+ ┌─────────────┐       │   │  backend (FastAPI)    │     │
+ │   Admin UI  │◄──────┼──►│  routers: jobs,       │     │
+ │  /admin/... │       │   │   applications, auth  │     │
+ └─────────────┘       │   └──┬─────────┬──────┬───┘     │
+                       │      │         │      │         │
+                       │      ▼         ▼      ▼         │
+                       │   ┌──────┐  ┌─────┐ ┌────────┐  │
+                       │   │ PG   │  │Redis│ │ Brevo  │  │
+                       │   │ jobs │  │views│ │ (SMTP) │  │
+                       │   │ apps │  │stats│ │  API   │  │
+                       │   └──────┘  │mlnk │ └────────┘  │
+                       │             │sess │      │      │
+                       │             │rate │      │      │
+                       │             └─────┘      │      │
+                       └─────────────────────────-┼──────┘
+                                                  ▼
+                                          ✉ confirmation
+                                          ✉ magic-link
 ```
 
-### Endpoint map
+**Two deployables share one Postgres and one Redis.** The frontend never touches the database — all data flows through the FastAPI HTTP API. Authentication uses a magic link issued via email (no passwords, no user table), validated against a Redis-backed session store.
 
-| Method | Path | Auth | Notes |
-|---|---|---|---|
-| GET | `/jobs` | public | open jobs only; Redis cache, 60 s TTL |
-| GET | `/jobs/{id}` | public | single job |
-| POST | `/jobs/{id}/apply` | public | rate-limited; triggers email |
-| POST | `/admin/jobs` | Bearer | create; invalidates jobs cache |
-| PATCH | `/admin/jobs/{id}` | Bearer | partial update / close; invalidates cache |
-| GET | `/admin/jobs` | Bearer | all jobs incl. closed |
-| GET | `/admin/applications` | Bearer | optional `?job_id=` filter |
-| GET | `/healthz` | public | `{"ok": true}` |
-| GET | `/docs` | public | Swagger UI |
+---
 
-### Data model
+## How Redis is used
 
-```
-Job                              Application
-├── id            PK             ├── id          PK
-├── title                        ├── job_id      FK → Job.id (indexed, cascade)
-├── description   text           ├── name
-├── location      nullable       ├── email       indexed
-├── is_open       bool (T)       ├── message     text
-└── created_at    timestamptz    └── created_at  timestamptz
-        │                                ▲
-        └────────── 1 : N ───────────────┘
-```
+Five distinct patterns, each with a visible UX consequence so reviewers can see Redis at work without reading logs.
 
-Tables are created on startup via `Base.metadata.create_all()` in the FastAPI
-lifespan handler (no Alembic — intentional for a 2-hour build).
+| Pattern | Redis primitive | Where it shows up |
+|---|---|---|
+| **Cache-aside on open-jobs list** | `GET/SET jobs:open` (TTL 60s) + `DEL` on mutation | List loads from cache after first hit; invalidated immediately on create/update |
+| **Per-job view counter** | `INCR job:views:{id}`, batched `MGET` for listings | `👁 N` next to each job on the public site, grows on every detail-page hit |
+| **Apply cooldown with visible TTL** | `SET rate:apply:{email}` (EX 3600) + `TTL` read | Submitting the form returns 429 with `retry_after_seconds`; the apply page shows a live "you can apply again in X min" timer driven by that TTL |
+| **Daily application stats** | `INCR stats:applications:{YYYY-MM-DD}` (EX 8 days), `MGET` across last 7 days | Admin dashboard shows Today / 7-day totals and a sparkline chart |
+| **Magic-link tokens + sessions** | `SET auth:magic:{token}` (TTL 600s) consumed by pipelined `GET+DEL`; `SET auth:session:{token}` (TTL 24h) | Used in admin sign-in (see below). Logout deletes the session key. |
 
-### Repository layout
+All Redis access is via `redis.asyncio` from one shared connection pool — see [`backend/app/cache.py`](backend/app/cache.py).
+
+---
+
+## How admin auth works (magic link)
+
+No passwords, no JWT, no user table — just a whitelist and Redis-backed one-time tokens.
 
 ```
-backend/
-  app/
-    main.py        app factory, CORS, lifespan (create_all), router mounting
-    config.py      env loading; fails fast on missing required vars
-    db.py          async engine + session; postgres:// → postgresql+asyncpg://
-    models.py      Job, Application (SQLAlchemy 2.0 DeclarativeBase)
-    schemas.py     Pydantic v2 request/response models
-    deps.py        require_admin (HTTPBearer) dependency
-    cache.py       Redis client, cache-aside helpers, rate limiter
-    email.py       Resend confirmation sender
-    routers/
-      jobs.py          public jobs + admin job CRUD
-      applications.py  admin applications listing
-  railpack.json    Railway build config (provider: python, start: uvicorn)
-  Procfile, requirements.txt, runtime.txt, .env.example
-
-frontend/
-  app/
-    (public)/        listing page, jobs/[id] detail + apply form
-    (admin)/admin/   login (server action), dashboard, new, applications
-    layout.tsx       root layout
-  lib/api.ts         typed API client (public + admin functions)
-  middleware.ts      protects /admin/* (except /admin/login) via cookie
-  railpack.json      Railway build config (provider: node, start: next start)
+ 1. Admin visits /admin/login, enters their email
+ 2. Frontend POSTs to backend /admin/auth/request
+ 3. Backend checks email against ADMIN_EMAILS env whitelist
+       └─ if listed → SET auth:magic:{token32} = email, TTL 10 min
+       └─ Brevo BackgroundTask emails the link to the admin
+       └─ Response is always 202 (no enumeration)
+ 4. Admin clicks the link → /admin/auth/callback?token=…
+       └─ Renders a confirm page (defeats email-scanner prefetch)
+ 5. Admin clicks "Sign in" → server action POSTs to backend /admin/auth/verify
+       └─ Atomic GET+DEL on auth:magic:{token} (single-use)
+       └─ SET auth:session:{newToken32} = email, TTL 24 h
+       └─ Frontend stores the session token in an httpOnly cookie
+ 6. Every subsequent admin API call sends Authorization: Bearer {session_token}
+       └─ Backend looks up the key in Redis; 401 if missing/expired
+ 7. Logout → DEL auth:session:{token} + clear cookie
 ```
 
-## Deploying to Railway
+Why a confirm-step page instead of consuming the token on the GET? Email security scanners (Gmail, corporate filters) routinely prefetch links and would burn the single-use token before the human clicks. A two-step interaction — GET renders a form, POST does the work — is the same trick Slack, Notion, and Linear use.
 
-This is the recommended path. The project ships with a `railpack.json` in each
-service folder so Railway's Railpack builder works out of the box.
+Implementation:
+- Backend: [`backend/app/routers/auth.py`](backend/app/routers/auth.py) + [`backend/app/deps.py`](backend/app/deps.py)
+- Frontend: [`frontend/app/(admin)/admin/login/`](frontend/app/%28admin%29/admin/login) (request) and [`frontend/app/(admin)/admin/auth/callback/`](frontend/app/%28admin%29/admin/auth/callback) (verify)
 
-### One-time setup
+---
 
-1. **Create the Railway project** — `railway.app/new` → **Deploy from GitHub repo** → select this repo.
-2. **Add Postgres** — inside the project: `+ New` → **Database** → **PostgreSQL**. Wait for `Online`.
-3. **Add Redis** — `+ New` → **Database** → **Redis**. Wait for `Online`.
-4. **Sign up at resend.com** — copy your API key from `API Keys` → `Create API Key`.
-5. **Generate an admin token** locally — `openssl rand -hex 32` (or any 32-byte hex string).
+## Email confirmations
 
-### Backend service
+Sent through [Brevo](https://brevo.com) via their transactional REST API.
 
-1. `+ New` → **GitHub Repo** → select this repo → name the service `backend`.
-2. **Settings → Source → Root Directory** = `backend` → Save. *Without this Railpack can't find `requirements.txt`.*
-3. **Variables → Raw Editor** → paste:
-   ```
-   DATABASE_URL=${{Postgres.DATABASE_URL}}
-   REDIS_URL=${{Redis.REDIS_URL}}
-   ADMIN_TOKEN=<your 32-byte hex token>
-   RESEND_API_KEY=<your Resend API key>
-   FRONTEND_URL=https://${{frontend.RAILWAY_PUBLIC_DOMAIN}}
-   ```
-   > The `${{ServiceName.VAR}}` syntax pulls values from sibling services automatically.
-   > Replace `Postgres` / `Redis` / `frontend` if your service names differ — check
-   > **Settings → Service Name** of each. Avoid quotes; the editor takes raw `KEY=VALUE`.
+- **Application confirmation:** dispatched in a FastAPI `BackgroundTask` *after* the 201 response is sent, so the candidate's request returns instantly. Failures are logged at `ERROR` level (visible in Railway logs) but never raised.
+- **Magic-link email:** same provider, same dispatch pattern.
+- **Sender:** a single email verified once in the Brevo dashboard — no DNS / domain setup required, which keeps the demo reproducible.
+- **Fallback behaviour:** if Brevo is unreachable, the user still sees a success page; the failure surfaces in Railway logs as `app.email — Brevo email failed for …`.
 
-4. **Settings → Networking → Generate Domain**. Note the URL (e.g. `backend-production-abc.up.railway.app`).
-5. **Deployments tab** — wait for green. First deploy takes ~2-3 minutes.
+See [`backend/app/email.py`](backend/app/email.py).
 
-### Frontend service
+---
 
-1. `+ New` → **GitHub Repo** → same repo → name the service `frontend`.
-2. **Settings → Source → Root Directory** = `frontend`.
-3. **Variables → Raw Editor**:
-   ```
-   NEXT_PUBLIC_API_URL=https://${{backend.RAILWAY_PUBLIC_DOMAIN}}
-   ```
-4. **Settings → Networking → Generate Domain**.
-5. Wait for the deploy to finish.
+## Tech stack
 
-### Finding your live URLs
+| Layer | Choice | Why |
+|---|---|---|
+| API | FastAPI 0.115 + Pydantic v2 | Async-native, auto-generates Swagger at `/docs`, lightweight |
+| ORM | SQLAlchemy 2.0 async + asyncpg | First-class async, fully typed `Mapped[...]` |
+| DB | PostgreSQL 16 | Railway template, zero config |
+| Cache / sessions / counters | Redis 7 | Railway template, used for 5 distinct patterns |
+| Email | Brevo (REST API) | Free tier 300/day, single-sender verification — no DNS required |
+| Frontend | Next.js 14 App Router + Tailwind | One project, two surfaces via route groups + middleware |
+| Auth | Magic link → Redis session → httpOnly cookie | No passwords, no JWT secret to leak, single-use tokens |
+| Hosting | Railway, no Docker | Nixpacks/Railpack auto-detect; Postgres and Redis as Railway templates |
 
-After both services finish deploying:
+No tests, no Alembic, no JWT, no Docker — intentional within the 2-hour scope.
 
-- **Frontend (public app)** — `backend` service → **Settings → Networking → Public Networking** → click the generated domain (or copy the URL). This is what you share / open in the browser.
-- **Backend Swagger** — same place on the `backend` service, then append `/docs` → `https://backend-production-abc.up.railway.app/docs`.
-- **Healthcheck** — append `/healthz` to the backend URL → should return `{"ok":true}`.
+---
 
-### Smoke-testing the live deploy
+## Live URLs
 
-```bash
-BACKEND=https://<your-backend-domain>
-FRONTEND=https://<your-frontend-domain>
-TOKEN=<your ADMIN_TOKEN>
-
-# 1. Backend is alive
-curl -s $BACKEND/healthz                          # {"ok":true}
-
-# 2. Create a job
-curl -s -X POST $BACKEND/admin/jobs \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Backend Engineer","description":"Build APIs","location":"Remote"}'
-
-# 3. List open jobs (hits Redis cache after first call)
-curl -s $BACKEND/jobs
-
-# 4. Submit application (rate-limited by email)
-curl -s -X POST $BACKEND/jobs/1/apply \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Jane","email":"you@example.com","message":"Hi"}'
-
-# 5. Open frontend in browser
-echo $FRONTEND
-```
-
-Then open `$FRONTEND` in your browser:
-1. See the job from step 2 in the public list.
-2. Click it → submit an application → check the inbox.
-3. Go to `$FRONTEND/admin/login` → paste your `ADMIN_TOKEN` → see the dashboard + applications.
-
-### Common Railway issues
-
-| Symptom | Fix |
+| Service | URL |
 |---|---|
-| Build fails with `railpack process exited` | Root Directory not set — set to `backend` or `frontend` in service Settings. |
-| `Could not open requirements file` | Same as above — Railpack ran from repo root, not `backend/`. |
-| `ERROR: required env var 'DATABASE_URL' is not set` | Reference variable can't resolve — check that the Postgres service is named exactly as written in the `${{...}}` reference. Click the eye icon in Variables to see the resolved value. |
-| `CORS` error in browser console | `FRONTEND_URL` on the backend doesn't match the actual frontend domain. Update and redeploy. |
-| Application form returns 500 | Resend API key invalid or missing. Check `RESEND_API_KEY` and the backend logs. |
-| Cold start after period of inactivity | Free Railway containers sleep — the first request takes a few extra seconds. |
+| Public site | https://frontend-production-2aa03.up.railway.app |
+| Admin sign-in | https://frontend-production-2aa03.up.railway.app/admin/login |
+| Backend Swagger | https://backend-production-55df.up.railway.app/docs |
+| Health check | https://backend-production-55df.up.railway.app/healthz |
 
-## Local development (optional)
+---
 
-You don't need this for evaluating the live service. Use it only if you're modifying code.
+## Local development
+
+### Prerequisites
+
+- Python 3.12
+- Node 20
+- A running Redis (`brew install redis && brew services start redis`, Docker, or the Railway Redis URL)
+- A running Postgres (Railway URL is easiest)
+- A Brevo account with a verified sender + API key
 
 ### Backend
 
 ```bash
 cd backend
 python -m venv .venv
-# Windows:
-.venv\Scripts\activate
-# macOS/Linux:
-source .venv/bin/activate
-
+.venv\Scripts\activate           # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
-# Fill .env with real values (see env vars table). For DATABASE_URL/REDIS_URL
-# you can either spin up local Postgres+Redis (Docker) or copy
-# DATABASE_PUBLIC_URL / REDIS_PUBLIC_URL from your Railway services.
 
+cp .env.example .env             # then fill in values
 uvicorn app.main:app --reload --port 8000 --env-file .env
 ```
 
-> Note the `--env-file .env` flag — uvicorn does not auto-load `.env` files and
-> `config.py` reads via `os.getenv`, so without this flag the process will fail
-> with `ERROR: required env var 'DATABASE_URL' is not set`.
-
-Open **http://localhost:8000/docs**.
+Open http://localhost:8000/docs.
 
 ### Frontend
 
 ```bash
 cd frontend
-npm install                                  # or: pnpm install
-cp .env.local.example .env.local
-# Set NEXT_PUBLIC_API_URL=http://localhost:8000
-
-npm run dev                                  # or: pnpm dev
+npm install
+cp .env.local.example .env.local # set NEXT_PUBLIC_API_URL=http://localhost:8000
+npm run dev
 ```
 
-Open **http://localhost:3000**.
+Open http://localhost:3000.
 
-## Environment variables
+### Env vars
 
-### Backend
+**Backend (`backend/.env`)**
 
-| Variable | Required | Railway value | Local value |
-|---|---|---|---|
-| `DATABASE_URL` | yes | `${{Postgres.DATABASE_URL}}` | full `postgres://...` URL |
-| `REDIS_URL` | yes | `${{Redis.REDIS_URL}}` | `redis://localhost:6379` |
-| `ADMIN_TOKEN` | yes | 32-byte hex (`openssl rand -hex 32`) | same |
-| `RESEND_API_KEY` | yes | from resend.com | same |
-| `FRONTEND_URL` | yes | `https://${{frontend.RAILWAY_PUBLIC_DOMAIN}}` | `http://localhost:3000` |
+| Key | Required | Notes |
+|---|---|---|
+| `DATABASE_URL` | ✅ | `postgres://…` — code rewrites to `postgresql+asyncpg://` |
+| `REDIS_URL` | optional | Defaults to `redis://localhost:6379` |
+| `BREVO_API_KEY` | ✅ | From Brevo dashboard → SMTP & API |
+| `BREVO_SENDER_EMAIL` | ✅ | Must be verified in Brevo |
+| `BREVO_SENDER_NAME` | optional | Defaults to `Job Board` |
+| `ADMIN_EMAILS` | ✅ | Comma-separated whitelist for magic-link sign-in |
+| `FRONTEND_URL` | ✅ (prod) | Used for CORS *and* for building magic-link URLs |
 
-### Frontend
+**Frontend (`frontend/.env.local`)**
 
-| Variable | Required | Railway value | Local value |
-|---|---|---|---|
-| `NEXT_PUBLIC_API_URL` | yes | `https://${{backend.RAILWAY_PUBLIC_DOMAIN}}` | `http://localhost:8000` |
+| Key | Notes |
+|---|---|
+| `NEXT_PUBLIC_API_URL` | Backend base URL, no trailing slash. **Inlined at build time** — changing it requires a redeploy |
 
-> Replace `Postgres` / `Redis` / `frontend` / `backend` with whatever the
-> services are actually named in your Railway project. Check
-> **Service → Settings → Service Name** for each.
+---
 
-## Redis usage
+## Deploying to Railway
 
-1. **Cache-aside on `GET /jobs`** ([backend/app/cache.py](backend/app/cache.py), [backend/app/routers/jobs.py](backend/app/routers/jobs.py))
-   The list of open jobs is stored in Redis with a 60-second TTL. On create/update the key is deleted so the next request repopulates it. This offloads repeated reads from Postgres.
+The Railway dashboard for this project hosts **four services** in one environment:
 
-2. **Sliding-window rate limit on `POST /jobs/{id}/apply`** ([backend/app/cache.py](backend/app/cache.py))
-   A Redis key `rate:apply:<email>` is set with a 3600-second TTL on the first application. Subsequent attempts within the hour receive HTTP 429. This prevents spam without a database write.
+| Service | Source | Purpose |
+|---|---|---|
+| `Postgres` | Railway template | Primary data store |
+| `Redis-CArr` | Railway template | Cache, counters, sessions, rate limits |
+| `backend` | GitHub repo, root dir `backend/` | FastAPI on Railpack (Python 3.12) |
+| `frontend` | GitHub repo, root dir `frontend/` | Next.js on Railpack (Node 20) |
 
-## What I'd improve
+![Railway dashboard with the four services running](docs/railway-deploy.png)
 
-- **Pagination** on job listing and applications list (add `limit`/`offset` query params)
-- **Full-text search** on jobs using `pg_trgm` or a dedicated search index
-- **Job edit page** in admin (currently only open/close toggle; title/description edits need API calls)
-- **Resend domain verification** — replace `onboarding@resend.dev` with a verified custom domain for production deliverability
-- **Proper auth** — replace single bearer token with short-lived JWTs or NextAuth for multi-user admin
-- **Error pages** — custom Next.js `error.tsx` and `not-found.tsx` per route group
-- **Optimistic UI** — client-side state updates while server action runs
-- **Telegram bot** (Phase 4) — aiogram 3.x Railway worker for managing listings without browser
+> Replace the screenshot at `docs/railway-deploy.png` with your own dashboard image.
 
+### One-time setup
 
-Email pushes
-Оставить sandbox + объяснить в README — для take-home допустимо, явно прописать «email demo требует адрес, верифицированный на Resend account».
-Верифицировать домен — нужен свой домен, добавляешь DNS-записи (SPF, DKIM), ~15 мин. Тогда можно отправлять с apply@твойдомен.
-Использовать Mailtrap / Brevo — у них песочница без ограничения на получателя.
+1. New Railway project → add **Postgres** template, add **Redis** template.
+2. Add **GitHub Repo** service for `backend/` — set Root Directory in Service Settings.
+3. Add another GitHub Repo service for `frontend/` — same routine.
+4. Generate public domains for both services (Settings → Networking).
+5. Populate the env vars listed above using Railway reference syntax (`${{Postgres.DATABASE_URL}}`, `${{Redis-CArr.REDIS_URL}}`, etc.).
+6. Push to `main` — both services rebuild automatically.
+
+### Railway gotchas this repo already handles
+
+- Railway hands out `postgres://…`; SQLAlchemy with asyncpg needs `postgresql+asyncpg://`. Handled in [`backend/app/db.py`](backend/app/db.py).
+- `NEXT_PUBLIC_*` vars are baked into the Next.js bundle at build time, so changing `NEXT_PUBLIC_API_URL` in Railway requires a redeploy — not a restart.
+- Magic-link URLs must use `FRONTEND_URL` with a real `https://…` host, not Next.js's internal proxy host. The callback uses `next/navigation`'s `redirect()` which builds the Location header from the request, not from `req.url`.
+
+---
+
+## API reference
+
+Full interactive docs (with try-it-out): **[`/docs`](https://backend-production-55df.up.railway.app/docs)**.
+
+### Public
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/jobs` | List open jobs (cache-aside, TTL 60s); each item includes a `views` count |
+| `GET` | `/jobs/{id}` | Returns one job; increments its Redis view counter |
+| `POST` | `/jobs/{id}/apply` | Submit application. 429 with `retry_after_seconds` if cooldown active |
+
+### Admin (bearer = Redis session token)
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/admin/auth/request` | Request magic-link email (always 202) |
+| `POST` | `/admin/auth/verify` | Exchange single-use link token for a 24h session token |
+| `POST` | `/admin/auth/logout` | Delete the session from Redis |
+| `GET` | `/admin/jobs` | All jobs (incl. closed) |
+| `POST` | `/admin/jobs` | Create a job; invalidates the open-jobs cache |
+| `PATCH` | `/admin/jobs/{id}` | Update / close a job; invalidates the open-jobs cache |
+| `GET` | `/admin/applications` | List applications, optional `?job_id=` filter |
+| `GET` | `/admin/stats` | Today, last 7 days, and per-day counts (from Redis) |
+
+### System
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/healthz` | `{ "ok": true }` |
+
+---
+
+## Project layout
+
+```
+jobBoard/
+├── backend/
+│   ├── app/
+│   │   ├── main.py            ── FastAPI app + lifespan create_all + CORS + routers
+│   │   ├── config.py          ── Strict env loading (fail-fast on missing required vars)
+│   │   ├── db.py              ── Async engine, session dep, postgres:// → +asyncpg rewrite
+│   │   ├── models.py          ── SQLAlchemy 2.0 Mapped[] models: Job, Application
+│   │   ├── schemas.py         ── Pydantic v2 IO models (incl. JobWithViewsOut, AuthSessionOut, StatsOut)
+│   │   ├── deps.py            ── require_admin (Redis session bearer)
+│   │   ├── cache.py           ── All Redis access: cache, counters, cooldown, stats, magic links, sessions
+│   │   ├── email.py           ── Brevo REST client + magic-link / confirmation templates
+│   │   └── routers/
+│   │       ├── jobs.py        ── Public + admin job/apply endpoints
+│   │       ├── applications.py ── Admin application list + /admin/stats
+│   │       └── auth.py        ── /admin/auth/{request,verify,logout}
+│   ├── railpack.json          ── Railway build/run config (no Docker)
+│   ├── Procfile               ── uvicorn entrypoint
+│   ├── requirements.txt
+│   └── .env.example
+├── frontend/
+│   ├── app/
+│   │   ├── (public)/
+│   │   │   ├── page.tsx       ── Job list with view counters
+│   │   │   └── jobs/[id]/page.tsx ── Job detail + apply form + live cooldown timer
+│   │   ├── (admin)/admin/
+│   │   │   ├── page.tsx       ── Stats cards + sparkline + job CRUD
+│   │   │   ├── new/page.tsx   ── Create job form
+│   │   │   ├── applications/page.tsx
+│   │   │   ├── login/         ── Email-only login page + server actions
+│   │   │   └── auth/callback/ ── Confirm page + server action that verifies the token
+│   │   └── layout.tsx
+│   ├── lib/api.ts             ── Typed fetch wrapper for the FastAPI surface
+│   ├── middleware.ts          ── httpOnly-cookie gate for /admin/* (excludes /login and /auth/*)
+│   ├── railpack.json
+│   └── .env.local.example
+└── README.md
+```
+
+---
+
+## What I'd improve next
+
+If this were going past a take-home into something I'd actually run for a real team:
+
+- **Tests.** A pytest suite covering the application happy path + rate-limit edge case; a Playwright smoke test for the public flow and admin sign-in.
+- **Alembic.** `Base.metadata.create_all()` is fine for a take-home; for a long-lived schema I want reviewable migrations.
+- **Email deliverability.** Verify a real domain in Brevo (SPF + DKIM) so confirmations don't land in spam.
+- **Telegram bot (the brief's bonus).** A worker service in the same Railway project, sharing the Postgres URL, with a `chat_id` whitelist for admin commands `/jobs`, `/new`, `/close`, `/applications`.
+- **Observability.** Structured logging (JSON) + Sentry on both services; a `/metrics` endpoint and a Grafana board for application-throughput trends.
+- **Rate limiting beyond apply.** Magic-link request endpoint should itself be rate-limited per IP — currently relies on Brevo's outbound limits.
+- **Search & pagination.** Job list grows past 50 entries; add cursor pagination and a title/location filter.
+- **Image uploads.** Company logos + applicant CV PDFs via Railway Volumes or S3-compatible storage.
+
+---
+
+<div align="center">
+
+Built in a focused session with FastAPI, Next.js, Postgres, Redis, Brevo, and Railway.
+
+</div>
