@@ -1,3 +1,83 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+> The original delivery playbook (spec + manual Railway checklist) follows below under
+> **«Структура поставки»** — left intact for reference. This top section reflects the
+> **current, built state** of the project.
+
+## Project state
+
+A full-stack job board, **already implemented** (backend + frontend + README).
+Built per a locked 2-hour spec — see the playbook below for the original requirements
+and coding rules (no tests, no Alembic, no auth beyond a bearer token, single Next.js app
+with route groups). The Telegram bot (Phase 4) is **not** built.
+
+- **backend/** — FastAPI 0.115, SQLAlchemy 2.0 async (asyncpg), Pydantic v2, Redis, Resend
+- **frontend/** — Next.js 14 App Router, Tailwind, route groups `(public)` / `(admin)`
+- Deploy target: Railway (no Docker, Nixpacks + Procfile)
+
+## Commands
+
+### Backend
+```bash
+cd backend
+python -m venv .venv && .venv\Scripts\activate     # macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env                                # then fill in values
+uvicorn app.main:app --reload --port 8000           # Swagger at /docs
+```
+
+### Frontend
+```bash
+cd frontend
+npm install                                         # or pnpm install
+cp .env.local.example .env.local                    # set NEXT_PUBLIC_API_URL=http://localhost:8000
+npm run dev                                          # http://localhost:3000
+npm run build                                        # production build (also type-checks)
+npx tsc --noEmit                                     # type-check only
+```
+
+### Verifying the product (no test suite by design)
+Manual verification only — see **README.md → "Testing the product"** for the full
+Swagger / curl / browser golden-path. Quick smoke checks:
+```bash
+curl -s http://localhost:8000/healthz                                  # {"ok":true}
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8000/admin/jobs   # 401/403 (auth enforced)
+```
+
+## Architecture (big picture)
+
+Two deployables sharing Postgres + Redis. The frontend never talks to the database —
+all data flows through the FastAPI HTTP API (`NEXT_PUBLIC_API_URL`).
+
+- **Auth**: single `ADMIN_TOKEN`. Backend checks `Authorization: Bearer` via the
+  `require_admin` dependency (`app/deps.py`). Frontend stores the token in an httpOnly
+  cookie set by a server action (`app/(admin)/admin/login/actions.ts`); `middleware.ts`
+  guards `/admin/*` except `/admin/login`.
+- **DB**: tables created on startup in the FastAPI lifespan (`Base.metadata.create_all`).
+  `app/db.py` rewrites Railway's `postgres://` → `postgresql+asyncpg://` before creating
+  the async engine. Two tables: `Job` 1—N `Application`.
+- **Redis, two meaningful patterns** (`app/cache.py`):
+  1. *Cache-aside* on `GET /jobs` — open-jobs list cached 60 s, key deleted on job
+     create/update so the next read repopulates.
+  2. *Sliding-window rate limit* on `POST /jobs/{id}/apply` — `rate:apply:<email>` set
+     with 3600 s TTL; repeat within the hour → 429.
+- **Email**: Resend, sent from a FastAPI `BackgroundTask` after the 201 response
+  (non-blocking). Delivery failures are logged, never raised (`app/email.py`).
+
+Endpoint map, request flow, data model, and file layout are documented in **README.md**.
+
+## Conventions (enforced by the locked spec)
+
+- Pydantic **v2** only (`ConfigDict`, `from_attributes`), full type hints, no `Any`.
+- All deps pinned in `requirements.txt` / `package.json`.
+- Read secrets via `os.getenv`; `config.py` fails fast if a required var is missing.
+- **Do not add**: tests, Alembic/migrations, JWT/OAuth/sessions, a second ORM, a second
+  Next.js app, or an observability stack. Scope-creep ideas go to the README roadmap.
+
+---
+
 # Структура поставки
 
 Дальше идут два независимых блока:
